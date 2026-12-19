@@ -43,6 +43,24 @@
 // ── RGB LED (ESP32-S3-DevKitC onboard) ───────────────────────────────────────
 #define RGB_LED_PIN 48
 
+// ── STA Retry & Fallback State ───────────────────────────────────────────────
+static const int MAX_STA_RETRIES = 4;
+volatile int  sta_retries         = 0;
+volatile bool sta_fallback_active = false;
+volatile bool led_flash_pending   = false;
+
+static void flashLEDPattern() {
+    for (int burst = 0; burst < 2; burst++) {
+        for (int i = 0; i < 3; i++) {
+            neopixelWrite(RGB_LED_PIN, 0, 20, 0);
+            delay(200);
+            neopixelWrite(RGB_LED_PIN, 0, 0, 0);
+            delay(500);
+        }
+    }
+    neopixelWrite(RGB_LED_PIN, 0, 0, 0);
+}
+
 // ── Forward declarations ─────────────────────────────────────────────────────
 static void enableNAPT();
 static void forwardDNStoClients();
@@ -195,6 +213,8 @@ static void forwardDNStoClients() {
 static void onWiFiEvent(WiFiEvent_t event) {
     switch (event) {
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+            sta_retries = 0;
+            sta_fallback_active = false;
             Serial.printf("[WiFi] STA connected  →  IP: %s  GW: %s  DNS: %s  (CH %d)\n",
                           WiFi.localIP().toString().c_str(),
                           WiFi.gatewayIP().toString().c_str(),
@@ -216,9 +236,19 @@ static void onWiFiEvent(WiFiEvent_t event) {
             break;
 
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-            Serial.println("[WiFi] STA disconnected — will auto-reconnect");
             napt_active = false;
-            WiFi.reconnect();
+            if (!sta_fallback_active && sta_retries < MAX_STA_RETRIES) {
+                sta_retries++;
+                Serial.printf("[WiFi] STA disconnected — retry %d/%d\n", sta_retries, MAX_STA_RETRIES);
+                WiFi.reconnect();
+            } else if (!sta_fallback_active) {
+                sta_fallback_active = true;
+                led_flash_pending = true;
+                Serial.println("[WiFi] STA max retries reached — stopping STA, keeping SoftAP active");
+                WiFi.setAutoReconnect(false);
+                WiFi.disconnect(false, false);
+                WiFi.mode(WIFI_AP);
+            }
             break;
 
         case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
@@ -602,7 +632,14 @@ void setup() {
             Serial.println(" connected!");
             // NAPT + DNS will be enabled by the event handler
         } else {
-            Serial.println("\n[STA] Initial connection timed out — will keep retrying");
+            Serial.println("\n[STA] Initial connection failed — falling back to Hotspot mode");
+            if (!sta_fallback_active) {
+                sta_fallback_active = true;
+                led_flash_pending = true;
+                WiFi.setAutoReconnect(false);
+                WiFi.disconnect(false, false);
+                WiFi.mode(WIFI_AP);
+            }
         }
     } else {
         Serial.println("[STA] No uplink configured");
@@ -620,6 +657,10 @@ void setup() {
 // ── Loop ─────────────────────────────────────────────────────────────────────
 
 void loop() {
+    if (led_flash_pending) {
+        led_flash_pending = false;
+        flashLEDPattern();
+    }
     server.handleClient();
     delay(2);  // cooperative yield to background lwIP/Wi-Fi tasks
 }

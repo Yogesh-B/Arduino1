@@ -85,6 +85,12 @@ static EspUsbDeviceNet usbNet(usbDevice);
 // ── RGB LED (ESP32-S3-DevKitC onboard NeoPixel) ─────────────────────────────
 #define RGB_LED_PIN 48
 
+// ── STA Retry & Fallback State ───────────────────────────────────────────────
+static const int MAX_STA_RETRIES = 4;
+volatile int  sta_retries         = 0;
+volatile bool sta_fallback_active = false;
+volatile bool led_flash_pending   = false;
+
 // ── Forward declarations ─────────────────────────────────────────────────────
 static void enableNAPT();
 static void forwardDNStoClients();
@@ -100,6 +106,7 @@ Preferences prefs;
 // WiFi STA config (connect to existing AP — the "dongle" function)
 String sta_ssid     = "";
 String sta_password = "";
+String sta_mac_str  = "";   // empty = use chip default
 
 // WiFi SoftAP config (broadcast hotspot — the "hotspot sharing" function)
 String ap_ssid      = "ESP32_Dongle_AP";
@@ -324,17 +331,19 @@ static void forwardDNStoClients() {
 // ══════════════════════════════════════════════════════════════════════════════
 
 static void updateLED() {
-    bool ap_on = (dongle_mode != MODE_STA_ONLY);
+    neopixelWrite(RGB_LED_PIN, 0, 0, 0);   // Keep LED off except during fallback flash
+}
 
-    if (sta_connected && ap_on) {
-        neopixelWrite(RGB_LED_PIN, 15, 0, 15);  // Purple  = AP+STA active
-    } else if (sta_connected) {
-        neopixelWrite(RGB_LED_PIN, 0, 0, 15);   // Blue    = STA connected
-    } else if (ap_on) {
-        neopixelWrite(RGB_LED_PIN, 0, 15, 0);   // Green   = AP only
-    } else {
-        neopixelWrite(RGB_LED_PIN, 15, 8, 0);   // Amber   = USB up, no WiFi
+static void flashLEDPattern() {
+    for (int burst = 0; burst < 2; burst++) {
+        for (int i = 0; i < 3; i++) {
+            neopixelWrite(RGB_LED_PIN, 0, 20, 0);
+            delay(200);
+            neopixelWrite(RGB_LED_PIN, 0, 0, 0);
+            delay(500);
+        }
     }
+    updateLED();
 }
 
 
@@ -345,6 +354,8 @@ static void updateLED() {
 static void onWiFiEvent(WiFiEvent_t event) {
     switch (event) {
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+            sta_retries = 0;
+            sta_fallback_active = false;
             sta_connected = true;
             Serial.printf("[WiFi] STA got IP: %s  GW: %s  DNS: %s\n",
                           WiFi.localIP().toString().c_str(),
@@ -359,8 +370,18 @@ static void onWiFiEvent(WiFiEvent_t event) {
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
             sta_connected = false;
             napt_active   = false;
-            Serial.println("[WiFi] STA disconnected — auto-reconnecting...");
-            WiFi.reconnect();
+            if (!sta_fallback_active && sta_retries < MAX_STA_RETRIES) {
+                sta_retries++;
+                Serial.printf("[WiFi] STA disconnected — retry %d/%d\n", sta_retries, MAX_STA_RETRIES);
+                WiFi.reconnect();
+            } else if (!sta_fallback_active) {
+                sta_fallback_active = true;
+                led_flash_pending = true;
+                Serial.println("[WiFi] STA max retries reached — falling back to AP mode only");
+                WiFi.setAutoReconnect(false);
+                WiFi.disconnect(false, false);
+                WiFi.mode(WIFI_AP);
+            }
             updateLED();
             break;
 
@@ -382,10 +403,27 @@ static void onWiFiEvent(WiFiEvent_t event) {
 // ██  NVS Configuration
 // ══════════════════════════════════════════════════════════════════════════════
 
+// ── Helpers: MAC parse / format ──────────────────────────────────────────────
+
+bool parseMac(const String& s, uint8_t out[6]) {
+    if (s.length() != 17) return false;
+    return sscanf(s.c_str(),
+        "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx",
+        &out[0], &out[1], &out[2], &out[3], &out[4], &out[5]) == 6;
+}
+
+String formatMac(const uint8_t mac[6]) {
+    char buf[18];
+    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return String(buf);
+}
+
 void loadConfig() {
     prefs.begin("dongle", true);
     sta_ssid     = prefs.getString("sta_ssid",  "");
     sta_password = prefs.getString("sta_pwd",   "");
+    sta_mac_str  = prefs.getString("sta_mac",   "");
     ap_ssid      = prefs.getString("ap_ssid",   "ESP32_Dongle_AP");
     ap_password  = prefs.getString("ap_pwd",    "12345678");
     dongle_mode  = (DongleMode)prefs.getUInt("mode", MODE_AP_STA);
@@ -396,6 +434,7 @@ void saveConfig() {
     prefs.begin("dongle", false);
     prefs.putString("sta_ssid", sta_ssid);
     prefs.putString("sta_pwd",  sta_password);
+    prefs.putString("sta_mac",  sta_mac_str);
     prefs.putString("ap_ssid",  ap_ssid);
     prefs.putString("ap_pwd",   ap_password);
     prefs.putUInt("mode",       (uint32_t)dongle_mode);
@@ -513,6 +552,10 @@ input:focus,select:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 3px 
 <label>WiFi Password</label>
 <input type='password' name='sta_pwd' value='%STA_PWD%' placeholder='Leave empty for open networks'>
 
+<label>Spoof STA MAC (optional)</label>
+<input type='text' name='sta_mac' value='%STA_MAC%' placeholder='AA:BB:CC:DD:EE:FF (empty = chip default)'>
+<div class='hint'>This MAC is what the upstream AP sees. Current STA MAC: %CUR_STA_MAC%</div>
+
 <h3>📶 SoftAP — broadcast hotspot</h3>
 <label>Hotspot Name (SSID)</label>
 <input type='text' name='ap_ssid' value='%AP_SSID%' required>
@@ -525,11 +568,16 @@ input:focus,select:focus{outline:none;border-color:#38bdf8;box-shadow:0 0 0 3px 
 )rawhtml";
 
 void fillPage(String &page, const String &scanOpts) {
-    page.replace("%STA_SSID%", sta_ssid);
-    page.replace("%STA_PWD%",  sta_password);
-    page.replace("%AP_SSID%",  ap_ssid);
-    page.replace("%AP_PWD%",   ap_password);
-    page.replace("%SCAN%",     scanOpts);
+    uint8_t cur_sta_mac[6];
+    esp_wifi_get_mac(WIFI_IF_STA, cur_sta_mac);
+
+    page.replace("%STA_SSID%",    sta_ssid);
+    page.replace("%STA_PWD%",     sta_password);
+    page.replace("%STA_MAC%",     sta_mac_str);
+    page.replace("%CUR_STA_MAC%", formatMac(cur_sta_mac));
+    page.replace("%AP_SSID%",     ap_ssid);
+    page.replace("%AP_PWD%",      ap_password);
+    page.replace("%SCAN%",        scanOpts);
 
     page.replace("%S0%", dongle_mode == MODE_STA_ONLY ? "selected" : "");
     page.replace("%S1%", dongle_mode == MODE_AP_ONLY  ? "selected" : "");
@@ -560,8 +608,22 @@ void handleScan() {
 }
 
 void handleSave() {
+    String smac = webServer.arg("sta_mac");
+    smac.trim();
+    uint8_t tmp[6];
+    if (smac.length() > 0 && !parseMac(smac, tmp)) {
+        webServer.send(400, "text/html",
+            "<html><body style='background:#0f172a;color:#e2e8f0;font-family:system-ui;padding:24px'>"
+            "<h2>&#x274C; Invalid STA MAC format.</h2>"
+            "<p>Use XX:XX:XX:XX:XX:XX or leave empty.</p>"
+            "<a href='/' style='color:#38bdf8'>Back</a></body></html>");
+        return;
+    }
+    smac.toUpperCase();
+
     sta_ssid     = webServer.arg("sta_ssid");
     sta_password = webServer.arg("sta_pwd");
+    sta_mac_str  = smac;
     ap_ssid      = webServer.arg("ap_ssid");
     ap_password  = webServer.arg("ap_pwd");
     dongle_mode  = (DongleMode)webServer.arg("mode").toInt();
@@ -653,6 +715,20 @@ void setup() {
             break;
     }
 
+    // ── 4.5 Apply STA MAC spoofing BEFORE softAP / WiFi.begin ────────────────
+    if (dongle_mode != MODE_AP_ONLY) {
+        uint8_t mac[6];
+        if (sta_mac_str.length() == 17 && parseMac(sta_mac_str, mac)) {
+            esp_err_t err = esp_wifi_set_mac(WIFI_IF_STA, mac);
+            Serial.printf("[MAC] STA spoof %s → %s\n",
+                          sta_mac_str.c_str(),
+                          err == ESP_OK ? "OK" : "FAILED");
+        }
+        uint8_t actual_sta[6];
+        esp_wifi_get_mac(WIFI_IF_STA, actual_sta);
+        Serial.printf("[MAC] STA: %s\n", formatMac(actual_sta).c_str());
+    }
+
     // ── 5. Start SoftAP if needed (for hotspot / AP mode) ────────────────────
     if (dongle_mode != MODE_STA_ONLY) {
         IPAddress apIP(192, 168, 4, 1);
@@ -677,7 +753,21 @@ void setup() {
         if (WiFi.status() == WL_CONNECTED) {
             Serial.println(" ✓");
         } else {
-            Serial.println("\n[STA] Timed out — will keep retrying in background");
+            Serial.println("\n[STA] Initial connection failed — falling back to AP mode only");
+            if (!sta_fallback_active) {
+                sta_fallback_active = true;
+                led_flash_pending = true;
+                WiFi.setAutoReconnect(false);
+                WiFi.disconnect(false, false);
+                WiFi.mode(WIFI_AP);
+                if (dongle_mode == MODE_STA_ONLY) {
+                    IPAddress apIP(192, 168, 4, 1);
+                    WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
+                    WiFi.softAP(ap_ssid.c_str(), ap_password.c_str(), 6, 0, 8);
+                    Serial.printf("[AP]  Fallback AP started: \"%s\" on %s\n",
+                                  ap_ssid.c_str(), WiFi.softAPIP().toString().c_str());
+                }
+            }
         }
     } else if (dongle_mode != MODE_AP_ONLY) {
         Serial.println("[STA] No uplink SSID configured");
@@ -709,6 +799,17 @@ void setup() {
 // ══════════════════════════════════════════════════════════════════════════════
 
 void loop() {
+    if (led_flash_pending) {
+        led_flash_pending = false;
+        if (sta_fallback_active && dongle_mode == MODE_STA_ONLY && WiFi.softAPIP() == IPAddress(0, 0, 0, 0)) {
+            IPAddress apIP(192, 168, 4, 1);
+            WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
+            WiFi.softAP(ap_ssid.c_str(), ap_password.c_str(), 6, 0, 8);
+            Serial.printf("[AP]  Fallback AP started: \"%s\" on %s\n",
+                          ap_ssid.c_str(), WiFi.softAPIP().toString().c_str());
+        }
+        flashLEDPattern();
+    }
     webServer.handleClient();
 
     // ── Periodic health check (every 30s) ────────────────────────────────────
