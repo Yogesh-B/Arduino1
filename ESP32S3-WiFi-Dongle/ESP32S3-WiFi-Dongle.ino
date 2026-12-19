@@ -377,10 +377,7 @@ static void onWiFiEvent(WiFiEvent_t event) {
             } else if (!sta_fallback_active) {
                 sta_fallback_active = true;
                 led_flash_pending = true;
-                Serial.println("[WiFi] STA max retries reached — falling back to AP mode only");
-                WiFi.setAutoReconnect(false);
-                WiFi.disconnect(false, false);
-                WiFi.mode(WIFI_AP);
+                Serial.println("[WiFi] STA max retries reached — scheduling fallback to AP mode only");
             }
             updateLED();
             break;
@@ -745,7 +742,7 @@ void setup() {
         WiFi.setAutoReconnect(true);
 
         unsigned long t0 = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) {
+        while (WiFi.status() != WL_CONNECTED && !sta_fallback_active && millis() - t0 < 15000) {
             delay(500);
             Serial.print(".");
         }
@@ -754,20 +751,8 @@ void setup() {
             Serial.println(" ✓");
         } else {
             Serial.println("\n[STA] Initial connection failed — falling back to AP mode only");
-            if (!sta_fallback_active) {
-                sta_fallback_active = true;
-                led_flash_pending = true;
-                WiFi.setAutoReconnect(false);
-                WiFi.disconnect(false, false);
-                WiFi.mode(WIFI_AP);
-                if (dongle_mode == MODE_STA_ONLY) {
-                    IPAddress apIP(192, 168, 4, 1);
-                    WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
-                    WiFi.softAP(ap_ssid.c_str(), ap_password.c_str(), 6, 0, 8);
-                    Serial.printf("[AP]  Fallback AP started: \"%s\" on %s\n",
-                                  ap_ssid.c_str(), WiFi.softAPIP().toString().c_str());
-                }
-            }
+            sta_fallback_active = true;
+            led_flash_pending = true;
         }
     } else if (dongle_mode != MODE_AP_ONLY) {
         Serial.println("[STA] No uplink SSID configured");
@@ -801,13 +786,15 @@ void setup() {
 void loop() {
     if (led_flash_pending) {
         led_flash_pending = false;
-        if (sta_fallback_active && dongle_mode == MODE_STA_ONLY && WiFi.softAPIP() == IPAddress(0, 0, 0, 0)) {
-            IPAddress apIP(192, 168, 4, 1);
-            WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
-            WiFi.softAP(ap_ssid.c_str(), ap_password.c_str(), 6, 0, 8);
-            Serial.printf("[AP]  Fallback AP started: \"%s\" on %s\n",
-                          ap_ssid.c_str(), WiFi.softAPIP().toString().c_str());
-        }
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(false, false);
+        WiFi.mode(WIFI_AP);
+        delay(100);
+        IPAddress apIP(192, 168, 4, 1);
+        WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
+        WiFi.softAP(ap_ssid.c_str(), ap_password.c_str(), 6, 0, 8);
+        Serial.printf("[AP]  Fallback AP started: \"%s\" on %s\n",
+                      ap_ssid.c_str(), WiFi.softAPIP().toString().c_str());
         flashLEDPattern();
     }
     webServer.handleClient();
